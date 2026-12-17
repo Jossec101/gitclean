@@ -46,8 +46,15 @@ func getLocalBranches(target string) ([]localBranch, error) {
 // runGit returns git's trimmed stdout and its exit code. A non-zero exit is
 // also an error, which carries git's stderr.
 func runGit(args ...string) (string, int, error) {
+	return runGitIn("", args...)
+}
+
+func runGitIn(dir string, args ...string) (string, int, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	// Keeps `git status` from locking the index under someone working there.
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -71,14 +78,27 @@ const (
 	squashed
 )
 
-// branchMergeStatus reports whether target already holds everything on branch.
-// The merge is computed in the object database, so the working tree, the index
-// and HEAD are never touched.
+func (s mergeStatus) confidence() string {
+	switch s {
+	case merged:
+		return "🟢 high (merged)"
+	case squashed:
+		return "🟡 medium (squashed)"
+	default:
+		return "🔴 not merged"
+	}
+}
+
 func branchMergeStatus(branch, target string) (mergeStatus, error) {
 	// The full ref name, because git reads a 40-hex branch name as a commit id.
-	ref := "refs/heads/" + branch
+	return mergeStatusOf("refs/heads/"+branch, target)
+}
 
-	_, code, err := runGit("merge-base", "--is-ancestor", ref, target)
+// mergeStatusOf reports whether target already holds everything on rev. The
+// merge is computed in the object database, so the working tree, the index and
+// HEAD are never touched.
+func mergeStatusOf(rev, target string) (mergeStatus, error) {
+	_, code, err := runGit("merge-base", "--is-ancestor", rev, target)
 	if err == nil {
 		return merged, nil
 	}
@@ -86,9 +106,9 @@ func branchMergeStatus(branch, target string) (mergeStatus, error) {
 		return notMerged, err
 	}
 
-	mergedTree, code, err := runGit("merge-tree", "--write-tree", target, ref)
+	mergedTree, code, err := runGit("merge-tree", "--write-tree", target, rev)
 	if code == 1 {
-		return notMerged, nil // conflicts, so the branch has changes target lacks
+		return notMerged, nil // conflicts, so rev has changes target lacks
 	}
 	if err != nil {
 		return notMerged, err
@@ -98,7 +118,7 @@ func branchMergeStatus(branch, target string) (mergeStatus, error) {
 		return notMerged, err
 	}
 	// A clean merge is not enough: only one that changes nothing in target
-	// proves the branch's work is already there.
+	// proves rev's work is already there.
 	if mergedTree == targetTree {
 		return squashed, nil
 	}
@@ -143,6 +163,15 @@ func backupRepo() (string, error) {
 	return backupDir, nil
 }
 
+// confirm takes the one reader every question shares, because a reader per
+// question would swallow the answers piped in for the next one.
+func confirm(in *bufio.Reader, question string) bool {
+	log.Info(question)
+	line, _ := in.ReadString('\n') // no answer is a no
+	answer := strings.ToLower(strings.TrimSpace(line))
+	return answer == "y" || answer == "yes"
+}
+
 func checkCLITool(tool string) bool {
 	cmd := exec.Command(tool, "--version")
 	if err := cmd.Run(); err != nil {
@@ -167,7 +196,7 @@ func main() {
 			},
 			&cli.BoolFlag{
 				Name:  "force",
-				Usage: "Delete branches without asking for confirmation.",
+				Usage: "Delete branches without asking for confirmation. Removing worktrees is always asked.",
 			},
 			&cli.StringFlag{
 				Name:  "target",
@@ -221,6 +250,12 @@ func main() {
 				log.WithError(err).Warnf("🛑 git fetch origin %s failed, continuing with local refs.", branchName)
 			}
 
+			in := bufio.NewReader(os.Stdin)
+			log.Debug("Looking for worktrees that are no longer needed...")
+			if err := cleanWorktrees(in, target, branchName, dryrun); err != nil {
+				log.WithError(err).Warn("🛑 Error checking worktrees, leaving them as they are")
+			}
+
 			log.Debug("Listing local branches...")
 			branches, err := getLocalBranches(branchName)
 			if err != nil {
@@ -272,22 +307,15 @@ func main() {
 					log.WithError(err).Warnf("🛑 Error checking if branch %s is merged or squashed, keeping it", branch)
 					continue
 				}
-				switch status {
-				case merged:
-					log.Debugf("Branch %s: merged", branch)
-					candidates = append(candidates, struct {
-						name       string
-						confidence string
-					}{branch, "🟢 high (merged)"})
-				case squashed:
-					log.Debugf("Branch %s: squashed", branch)
-					candidates = append(candidates, struct {
-						name       string
-						confidence string
-					}{branch, "🟡 medium (squashed)"})
-				case notMerged:
+				if status == notMerged {
 					log.Debugf("Branch %s: has changes %s lacks, keeping it", branch, target)
+					continue
 				}
+				log.Debugf("Branch %s: %s", branch, status.confidence())
+				candidates = append(candidates, struct {
+					name       string
+					confidence string
+				}{branch, status.confidence()})
 			}
 			if inWorktree > 0 {
 				log.Infof("%d branches checked out in a worktree, skipping", inWorktree)
@@ -321,13 +349,7 @@ func main() {
 					percent := float64(len(candidates)) / float64(len(branches)) * 100
 					log.Infof("About to delete %.1f%% of local branches", percent)
 				}
-				log.Info("Proceed with deletion? (y/N): ")
-				var resp string
-				scan := bufio.NewScanner(os.Stdin)
-				if scan.Scan() {
-					resp = strings.ToLower(strings.TrimSpace(scan.Text()))
-				}
-				if resp != "y" && resp != "yes" {
+				if !confirm(in, "Proceed with deletion? (y/N): ") {
 					log.Info("Aborted.")
 					return nil
 				}

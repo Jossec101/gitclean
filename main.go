@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -21,40 +22,87 @@ var (
 	date    = "unknown"
 )
 
-func getLocalBranches(target string) ([]string, error) {
-	cmd := exec.Command("git", "branch", "-l")
-	cmd.Env = append(os.Environ(), "GIT_PAGER=cat") // Prevent pager
-	out, err := cmd.Output()
+type localBranch struct {
+	name         string
+	worktreePath string
+}
+
+func getLocalBranches(target string) ([]localBranch, error) {
+	out, _, err := runGit("for-each-ref", "--format=%(refname:lstrip=2)%00%(worktreepath)", "refs/heads")
 	if err != nil {
 		return nil, err
 	}
-	branches := []string{}
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		branch := strings.TrimSpace(strings.TrimPrefix(scanner.Text(), "* "))
-		if branch != target {
-			branches = append(branches, branch)
+	branches := []localBranch{}
+	for _, line := range strings.Split(out, "\n") {
+		name, worktreePath, found := strings.Cut(line, "\x00")
+		if !found || name == target {
+			continue
 		}
+		branches = append(branches, localBranch{name: name, worktreePath: worktreePath})
 	}
 	return branches, nil
 }
 
-func isSquashed(branch, target string) (bool, error) {
-	cmd := exec.Command("git", "merge", "--no-commit", "--no-ff", branch)
-	cmd.Env = os.Environ()
-	cmd.Env = append(cmd.Env, "GIT_MERGE_AUTOEDIT=no")
+// runGit returns git's trimmed stdout and its exit code. A non-zero exit is
+// also an error, which carries git's stderr.
+func runGit(args ...string) (string, int, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("git", args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	err := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
 	if err == nil {
-		// No changes, likely squashed
-		abortCmd := exec.Command("git", "merge", "--abort")
-		if abortErr := abortCmd.Run(); abortErr != nil {
-			return true, fmt.Errorf("merge abort failed: %v", abortErr)
-		}
-		return true, nil
+		return out, 0, nil
 	}
-	abortCmd := exec.Command("git", "merge", "--abort")
-	_ = abortCmd.Run() // ignore error here
-	return false, nil
+	code := -1
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		code = exitErr.ExitCode()
+	}
+	return out, code, fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+}
+
+type mergeStatus int
+
+const (
+	notMerged mergeStatus = iota
+	merged
+	squashed
+)
+
+// branchMergeStatus reports whether target already holds everything on branch.
+// The merge is computed in the object database, so the working tree, the index
+// and HEAD are never touched.
+func branchMergeStatus(branch, target string) (mergeStatus, error) {
+	// The full ref name, because git reads a 40-hex branch name as a commit id.
+	ref := "refs/heads/" + branch
+
+	_, code, err := runGit("merge-base", "--is-ancestor", ref, target)
+	if err == nil {
+		return merged, nil
+	}
+	if code != 1 {
+		return notMerged, err
+	}
+
+	mergedTree, code, err := runGit("merge-tree", "--write-tree", target, ref)
+	if code == 1 {
+		return notMerged, nil // conflicts, so the branch has changes target lacks
+	}
+	if err != nil {
+		return notMerged, err
+	}
+	targetTree, _, err := runGit("rev-parse", "--verify", target+"^{tree}")
+	if err != nil {
+		return notMerged, err
+	}
+	// A clean merge is not enough: only one that changes nothing in target
+	// proves the branch's work is already there.
+	if mergedTree == targetTree {
+		return squashed, nil
+	}
+	return notMerged, nil
 }
 
 func backupRepo() (string, error) {
@@ -187,8 +235,14 @@ func main() {
 				name       string
 				confidence string
 			}{}
-			mergedSet := make(map[string]bool)
-			for _, branch := range branches {
+			inWorktree := 0
+			for _, localBranch := range branches {
+				branch := localBranch.name
+				if localBranch.worktreePath != "" {
+					log.Debugf("Branch %s: checked out in %s, skipping", branch, localBranch.worktreePath)
+					inWorktree++
+					continue
+				}
 				// Check if branch has a PR using gh pr view
 				cmd := exec.Command("gh", "pr", "view", branch, "--json", "mergedAt,title,body,state")
 				out, err := cmd.Output()
@@ -212,28 +266,31 @@ func main() {
 						}
 					}
 				}
-				if mergedSet[branch] {
+				log.Debugf("Checking if branch %s is merged or squashed...", branch)
+				status, err := branchMergeStatus(branch, target)
+				if err != nil {
+					log.WithError(err).Warnf("🛑 Error checking if branch %s is merged or squashed, keeping it", branch)
+					continue
+				}
+				switch status {
+				case merged:
 					log.Debugf("Branch %s: merged", branch)
 					candidates = append(candidates, struct {
 						name       string
 						confidence string
 					}{branch, "🟢 high (merged)"})
-				} else {
-					log.Debugf("Checking if branch %s is squashed...", branch)
-					squashed, err := isSquashed(branch, target)
-					log.Debugf("Branch %s squashed: %v, error: %v", branch, squashed, err)
-					if err != nil {
-						log.WithError(err).Warnf("🛑 Error checking if branch %s is squashed", branch)
-						continue
-					}
-					if squashed {
-						log.Debugf("Branch %s: squashed", branch)
-						candidates = append(candidates, struct {
-							name       string
-							confidence string
-						}{branch, "🟡 medium (squashed)"})
-					}
+				case squashed:
+					log.Debugf("Branch %s: squashed", branch)
+					candidates = append(candidates, struct {
+						name       string
+						confidence string
+					}{branch, "🟡 medium (squashed)"})
+				case notMerged:
+					log.Debugf("Branch %s: has changes %s lacks, keeping it", branch, target)
 				}
+			}
+			if inWorktree > 0 {
+				log.Infof("%d branches checked out in a worktree, skipping", inWorktree)
 			}
 
 			log.Infof("Branches that would be deleted (%d):", len(candidates))

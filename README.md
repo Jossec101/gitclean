@@ -3,11 +3,12 @@
 A tool to clean up local git branches that have already been merged or squashed into a target branch (default: `main`).
 
 ## Requirements
-- `git` (command-line tool)
+- `git` 2.38 or newer (command-line tool)
 - GitHub CLI (`gh`)
 
 ## Features
-- Safely deletes local branches that have been merged or squashed into the target branch
+- Deletes local branches that have been merged or squashed into the target branch. "Squashed" means that merging the branch would change nothing in the target; a branch with changes of its own is kept
+- Compares branches without touching your working tree, and skips branches checked out in a worktree
 - Checks each branch for a merged pull request using GitHub CLI (`gh pr view`); skips branches with open PRs
 - Backs up your repository before deleting any branches
 - Dry-run mode: preview branches that would be deleted without making changes
